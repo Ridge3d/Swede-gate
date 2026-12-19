@@ -1,0 +1,86 @@
+name: Build and verify phone and watch
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      publish_internal:
+        description: "Publish both signed bundles to private internal Play tracks"
+        required: true
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-36" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Test core
+        run: |
+          mkdir -p /tmp/gate-tests
+          javac -d /tmp/gate-tests core/src/main/java/com/apillc/swedegate/core/Rules.java core/src/test/java/com/apillc/swedegate/core/RulesTest.java
+          java -cp /tmp/gate-tests com.apillc.swedegate.core.RulesTest
+      - name: Build and lint both apps
+        run: gradle :phone:assembleDebug :watch:assembleDebug :phone:lintDebug :watch:lintDebug
+      - uses: actions/upload-artifact@v4
+        with:
+          name: debug-test-apks
+          path: |
+            phone/build/outputs/apk/debug/*.apk
+            watch/build/outputs/apk/debug/*.apk
+  release:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: private-release
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - run: sdkmanager "platforms;android-36" "build-tools;35.0.0"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.11.1'
+      - name: Produce signed bundles
+        env:
+          SIGNING_KEYSTORE_BASE64: ${{ secrets.SIGNING_KEYSTORE_BASE64 }}
+          SIGNING_STORE_PASSWORD: ${{ secrets.SIGNING_STORE_PASSWORD }}
+          SIGNING_KEY_ALIAS: ${{ secrets.SIGNING_KEY_ALIAS }}
+          SIGNING_KEY_PASSWORD: ${{ secrets.SIGNING_KEY_PASSWORD }}
+          VERSION_CODE: ${{ github.run_number }}
+          VERSION_NAME: 0.1.${{ github.run_number }}
+        run: |
+          set -e
+          test -n "$SIGNING_KEYSTORE_BASE64" && test -n "$SIGNING_STORE_PASSWORD" && test -n "$SIGNING_KEY_ALIAS" && test -n "$SIGNING_KEY_PASSWORD"
+          export SIGNING_STORE_FILE="$RUNNER_TEMP/swedegate.jks"
+          trap 'rm -f "$SIGNING_STORE_FILE"' EXIT
+          printf '%s' "$SIGNING_KEYSTORE_BASE64" | base64 --decode > "$SIGNING_STORE_FILE"
+          gradle :phone:bundleRelease :watch:bundleRelease
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signed-play-bundles
+          path: |
+            phone/build/outputs/bundle/release/*.aab
+            watch/build/outputs/bundle/release/*.aab
+      - name: Publish approved private release
+        if: inputs.publish_internal
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          test -n "$PLAY_SERVICE_ACCOUNT_JSON"
+          python -m pip install "google-auth[requests]>=2.38,<3"
+          python scripts/publish_internal.py
